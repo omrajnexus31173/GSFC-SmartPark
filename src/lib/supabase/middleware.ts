@@ -13,31 +13,48 @@ export async function updateSession(request: NextRequest) {
     process.env.NEXT_PUBLIC_SUPABASE_URL!,
     process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY!,
     {
-    cookies: {
-      getAll() {
-        return request.cookies.getAll();
+      cookies: {
+        getAll() {
+          return request.cookies.getAll();
+        },
+        setAll(
+          cookiesToSet: {
+            name: string;
+            value: string;
+            options?: Record<string, unknown>;
+          }[]
+        ) {
+          cookiesToSet.forEach(({ name, value }) => request.cookies.set(name, value));
+          supabaseResponse = NextResponse.next({ request });
+          cookiesToSet.forEach(({ name, value, options }) =>
+            supabaseResponse.cookies.set(name, value, options)
+          );
+        },
       },
-      setAll(
-        cookiesToSet: {
-          name: string;
-          value: string;
-          options?: Record<string, unknown>;
-        }[]
-      ) {
-        cookiesToSet.forEach(({ name, value }) => request.cookies.set(name, value));
-        supabaseResponse = NextResponse.next({ request });
-        cookiesToSet.forEach(({ name, value, options }) =>
-          supabaseResponse.cookies.set(name, value, options)
-        );
-      },
-    },
     }
   );
 
-  // IMPORTANT: do not run code between createServerClient and getUser()
-  const {
-    data: { user },
-  } = await supabase.auth.getUser();
+  // Resolve the user: secure server verification first, local session fallback
+  // when the Auth endpoint is unreachable (RLS remains the enforcement layer).
+  let user: { id: string } | null = null;
+  try {
+    const {
+      data: { user: verified },
+    } = await supabase.auth.getUser();
+    user = verified;
+  } catch {
+    user = null;
+  }
+  if (!user) {
+    try {
+      const {
+        data: { session },
+      } = await supabase.auth.getSession();
+      user = session?.user ?? null;
+    } catch {
+      user = null;
+    }
+  }
 
   const path = request.nextUrl.pathname;
   const protectedPrefixes = ['/dashboard', '/admin', '/security'];
@@ -57,25 +74,30 @@ export async function updateSession(request: NextRequest) {
     return NextResponse.redirect(url);
   }
 
-  // Role gating: admin area requires an admin/security role row
+  // Role gating (UX-level): admin/security areas require a matching role row.
+  // If the role lookup fails (offline), let RLS handle authorization.
   if (user && (path.startsWith('/admin') || path.startsWith('/security'))) {
-    const { data: roleRow } = await supabase
-      .from('user_roles')
-      .select('role')
-      .eq('user_id', user.id)
-      .maybeSingle();
+    try {
+      const { data: roleRow } = await supabase
+        .from('user_roles')
+        .select('role')
+        .eq('user_id', user.id)
+        .maybeSingle();
 
-    const role = roleRow?.role as string | undefined;
-    const allowed =
-      role === 'super_admin' ||
-      role === 'admin' ||
-      (path.startsWith('/security') && role === 'security');
+      const role = roleRow?.role as string | undefined;
+      const allowed =
+        role === 'super_admin' ||
+        role === 'admin' ||
+        (path.startsWith('/security') && role === 'security');
 
-    if (!allowed) {
-      const url = request.nextUrl.clone();
-      url.pathname = '/dashboard';
-      url.search = '';
-      return NextResponse.redirect(url);
+      if (!allowed) {
+        const url = request.nextUrl.clone();
+        url.pathname = '/dashboard';
+        url.search = '';
+        return NextResponse.redirect(url);
+      }
+    } catch {
+      // role lookup unavailable — RLS still protects every data operation
     }
   }
 

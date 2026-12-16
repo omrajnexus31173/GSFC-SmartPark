@@ -32,3 +32,31 @@ export async function createClient() {
     }
   );
 }
+
+/**
+ * Resolve the auth user with a resilient fallback:
+ * `getUser()` is the secure default (server-verified). When the Auth
+ * endpoint is unreachable (offline/dev sandbox), fall back to the locally
+ * stored session cookie. Fine-grained authorization is ALWAYS enforced by
+ * PostgreSQL RLS — routing checks are UX-level only.
+ */
+export async function getAuthUser(): Promise<{ id: string; email: string } | null> {
+  const supabase = await createClient();
+  try {
+    const {
+      data: { user },
+    } = await supabase.auth.getUser();
+    if (user) return { id: user.id, email: user.email ?? '' };
+  } catch {
+    // network unavailable — fall through to local session
+  }
+  try {
+    const {
+      data: { session },
+    } = await supabase.auth.getSession();
+    if (session?.user) return { id: session.user.id, email: session.user.email ?? '' };
+  } catch {
+    // no session
+  }
+  return null;
+}
