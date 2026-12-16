@@ -149,8 +149,9 @@ npm run build      # production build
 1. Push this repository to GitHub.
 2. In Vercel: **New Project → Import** the GitHub repository (framework: Next.js — auto-detected).
 3. Add the environment variables from section 4 (mark secret values as *sensitive*).
-4. Deploy. The `vercel.json` cron runs `/api/cron/sms-reminders` every minute using
-   `Authorization: Bearer $CRON_SECRET` — set `CRON_SECRET` in Vercel.
+4. Deploy. The `vercel.json` cron calls `/api/cron/sms-reminders` daily as a catch-up run
+   (Hobby-plan limit), authenticated with `Authorization: Bearer $CRON_SECRET` — set
+   `CRON_SECRET` in Vercel. For minute-level scheduling see "Known limitations" below.
 5. Verify: auth login/callback, an end-to-end booking, the SMS scheduler response in
    `/admin/sms`, and PDF/Excel export from `/admin/reports`.
 
@@ -195,9 +196,15 @@ responsive layout · production build (`npm run build` passes).
   physical sensors, per the project scope.
 - **University helpline** shows a placeholder — no phone number is invented. GSFC University
   administration should supply the official contact.
-- Vercel Cron on the hobby tier runs at reduced frequency in some cases; for guaranteed
-  minute-level scheduling use a Pro plan or an external scheduler hitting
-  `/api/cron/sms-reminders` with the `CRON_SECRET` bearer token.
+- **Cron frequency** — the bundled `vercel.json` schedules a **daily** catch-up run of
+  `/api/cron/sms-reminders` (the Vercel Hobby plan only permits daily cron jobs). For
+  production-grade minute-level reminder scheduling use either:
+  1. an external free scheduler (e.g. cron-job.org, Upstash QStash) calling
+     `https://<your-domain>/api/cron/sms-reminders` every minute with the header
+     `Authorization: Bearer $CRON_SECRET`, or
+  2. a Vercel Pro plan, which allows `* * * * *` in `vercel.json`.
+  The scheduler is idempotent and catch-up safe — enforcement decisions are never missed;
+  admins can also run it manually from **Admin → SMS Centre**.
 
 ---
 
