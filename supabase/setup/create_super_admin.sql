@@ -20,6 +20,9 @@
 -- Both functions are SECURITY DEFINER and record audit entries.
 
 -- ---------- Create a login-capable auth user (user + identity) ----------
+-- NOTE: GoTrue requires '' (not NULL) in its token columns — a bare INSERT
+-- into auth.users leaves them NULL and every password sign-in then fails
+-- with 500 "Database error querying schema" (supabase/auth issue #1940).
 CREATE OR REPLACE FUNCTION public.create_auth_user(
   p_email TEXT,
   p_password TEXT,
@@ -36,9 +39,14 @@ DECLARE
 BEGIN
   INSERT INTO auth.users (instance_id, id, aud, role, email, encrypted_password,
                           email_confirmed_at, confirmed_at,
+                          confirmation_token, recovery_token, email_change,
+                          email_change_token_new, email_change_token_current,
+                          phone_change, phone_change_token, reauthentication_token,
+                          email_change_confirm_status,
                           raw_app_meta_data, raw_user_meta_data, created_at, updated_at)
   VALUES ('00000000-0000-0000-0000-000000000000', v_id, 'authenticated', 'authenticated',
           lower(p_email), crypt(p_password, gen_salt('bf')), now(), now(),
+          '', '', '', '', '', '', '', '', 0,
           '{"provider":"email","providers":["email"]}',
           jsonb_build_object('full_name', p_full_name, 'person_type', p_person::text,
                              'staff_id', p_staff_id, 'enrollment_no', p_enrollment_no),
