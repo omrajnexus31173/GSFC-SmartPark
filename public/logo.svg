@@ -1,0 +1,14 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64" role="img" aria-label="GSFC SmartPark">
+  <defs>
+    <linearGradient id="badge" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#173A6B"/>
+      <stop offset="1" stop-color="#0D2242"/>
+    </linearGradient>
+  </defs>
+  <!-- Badge -->
+  <rect x="2" y="2" width="60" height="60" rx="14" fill="url(#badge)"/>
+  <!-- Parking bay markings -->
+  <rect x="12" y="50" width="40" height="3" rx="1.5" fill="#2F80ED" opacity="0.9"/>
+  <!-- Geometric "P" -->
+  <path fill="#FFFFFF" fill-rule="evenodd" d="M20 12 L33 12 A12 12 0 0 1 33 36 L28 36 L28 52 L20 52 Z M28 19 L33 19 A5 5 0 0 1 33 29 L28 29 Z"/>
+</svg>
