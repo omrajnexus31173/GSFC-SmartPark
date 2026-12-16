@@ -7,15 +7,62 @@
 -- Option A — Environment-based provisioning (recommended):
 --   1. Set SUPER_ADMIN_EMAIL and SUPER_ADMIN_PASSWORD in your
 --      server environment (never in the frontend).
---   2. Register the account through Supabase Auth (sign-up), then
---      run Option B with that email to promote it.
+--   2. Create the auth user with public.create_auth_user(...) below
+--      (it creates the GoTrue user AND the required email identity —
+--      a raw INSERT into auth.users alone breaks password login).
+--   3. Run public.promote_to_super_admin(<email>) to grant the role.
 --
 -- Option B — Promote an existing user by email (run in the
 -- Supabase SQL editor or via `supabase db push`):
 --
 --   SELECT public.promote_to_super_admin('admin@gsfcuniversity.ac.in');
 --
--- The function below is SECURITY DEFINER and records an audit entry.
+-- Both functions are SECURITY DEFINER and record audit entries.
+
+-- ---------- Create a login-capable auth user (user + identity) ----------
+CREATE OR REPLACE FUNCTION public.create_auth_user(
+  p_email TEXT,
+  p_password TEXT,
+  p_full_name TEXT,
+  p_staff_id TEXT DEFAULT NULL,
+  p_enrollment_no TEXT DEFAULT NULL,
+  p_person public.person_type DEFAULT 'staff'
+)
+RETURNS UUID
+LANGUAGE plpgsql SECURITY DEFINER SET search_path = public
+AS $$
+DECLARE
+  v_id UUID := gen_random_uuid();
+BEGIN
+  INSERT INTO auth.users (instance_id, id, aud, role, email, encrypted_password,
+                          email_confirmed_at, confirmed_at,
+                          raw_app_meta_data, raw_user_meta_data, created_at, updated_at)
+  VALUES ('00000000-0000-0000-0000-000000000000', v_id, 'authenticated', 'authenticated',
+          lower(p_email), crypt(p_password, gen_salt('bf')), now(), now(),
+          '{"provider":"email","providers":["email"]}',
+          jsonb_build_object('full_name', p_full_name, 'person_type', p_person::text,
+                             'staff_id', p_staff_id, 'enrollment_no', p_enrollment_no),
+          now(), now());
+
+  -- GoTrue requires an email identity row for password login
+  INSERT INTO auth.identities (id, provider_id, user_id, identity_data, provider,
+                               last_sign_in_at, created_at, updated_at)
+  VALUES (gen_random_uuid(), lower(p_email), v_id,
+          jsonb_build_object('sub', v_id::text, 'email', lower(p_email), 'email_verified', true),
+          'email', now(), now(), now());
+
+  RETURN v_id;
+END;
+$$;
+
+REVOKE EXECUTE ON FUNCTION public.create_auth_user(TEXT, TEXT, TEXT, TEXT, TEXT, public.person_type) FROM PUBLIC;
+REVOKE EXECUTE ON FUNCTION public.create_auth_user(TEXT, TEXT, TEXT, TEXT, TEXT, public.person_type) FROM anon, authenticated;
+GRANT EXECUTE ON FUNCTION public.create_auth_user(TEXT, TEXT, TEXT, TEXT, TEXT, public.person_type) TO service_role;
+
+-- Example:
+--   SELECT public.create_auth_user('admin@gsfcuniversity.ac.in', '<strong-password>',
+--                                  'Super Admin', 'GSFC-ADMIN-001', NULL, 'staff');
+--   SELECT public.promote_to_super_admin('admin@gsfcuniversity.ac.in');
 
 CREATE OR REPLACE FUNCTION public.promote_to_super_admin(p_email TEXT)
 RETURNS VOID
