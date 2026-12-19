@@ -114,9 +114,9 @@ export default function AdminSlotsPage() {
     let nextSeq = Math.max(0, ...(existing ?? []).map((s) => s.seq)) + 1;
     const prefix = `${SLOT_PREFIX[category]}-${ALLOC_PREFIX[allocation]}`;
 
-    // Place new slots WITHOUT overlapping existing ones: start to the right of
-    // the rightmost existing slot; wrap to a fresh row below everything when
-    // the row would run off the designer canvas.
+    // Place new slots WITHOUT overlapping existing ones: the new batch starts
+    // below everything already at this location (one clean block per batch),
+    // wrapping every 10 slots into rows.
     const { data: allNow } = await supabase
       .from('parking_slots')
       .select('x, y, w, h')
@@ -127,11 +127,9 @@ export default function AdminSlotsPage() {
       w: Number(s.w),
       h: Number(s.h),
     }));
-    const maxRight = rects.length ? Math.max(...rects.map((r) => r.x + r.w)) : 0;
     const maxBottom = rects.length ? Math.max(...rects.map((r) => r.y + r.h)) : 0;
-    let startX = maxRight > 0 ? maxRight + 20 : 20;
-    const startY = maxBottom > 0 ? maxBottom + 30 : 20;
-    if (startX + 10 * 80 > 1400) startX = 20;
+    const startX = 24;
+    const startY = maxBottom > 0 ? maxBottom + 36 : 16;
 
     const rows = [];
     for (let i = 0; i < count; i++) {
