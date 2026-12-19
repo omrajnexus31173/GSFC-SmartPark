@@ -93,6 +93,17 @@ export function buildISO(date: string, time: string): string {
   return new Date(`${date}T${time}:00+05:30`).toISOString();
 }
 
+/**
+ * Safe version of buildISO: returns null instead of throwing when the
+ * date/time inputs are empty or invalid (an empty <input type="time"> would
+ * otherwise crash every render via toISOString()).
+ */
+export function safeBuildISO(date: string, time: string): string | null {
+  if (!date || !time) return null;
+  const d = new Date(`${date}T${time}:00+05:30`);
+  return Number.isNaN(d.getTime()) ? null : d.toISOString();
+}
+
 export function todayISODate(): string {
   return new Date().toLocaleDateString('en-CA', { timeZone: 'Asia/Kolkata' });
 }

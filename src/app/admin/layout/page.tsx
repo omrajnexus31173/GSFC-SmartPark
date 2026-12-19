@@ -42,6 +42,7 @@ export default function LayoutDesignerPage() {
     const list = (locs ?? []) as ParkingLocation[];
     setLocations(list);
     const target = locationId || list[0]?.id;
+    if (!locationId && target) setLocationId(target);
     if (target) {
       const { data: slotRows } = await supabase
         .from('parking_slots')
@@ -54,8 +55,30 @@ export default function LayoutDesignerPage() {
       for (const s of rowsData) {
         pos[s.id] = { x: Number(s.x), y: Number(s.y), w: Number(s.w), h: Number(s.h) };
       }
+
+      // If two or more slots share the same top-left corner (e.g. batches were
+      // created on top of each other), auto-arrange them into a clean grid so
+      // the designer never shows collapsed/overlapping boxes.
+      const corners = new Set(rowsData.map((s) => `${Number(s.x)},${Number(s.y)}`));
+      const hasOverlap = corners.size < rowsData.length;
+      if (hasOverlap && rowsData.length > 0) {
+        const cellW = Math.max(...rowsData.map((s) => Number(s.w))) + spacing;
+        const cellH = Math.max(...rowsData.map((s) => Number(s.h))) + spacing;
+        const perRow = Math.max(1, cols);
+        rowsData.forEach((s, i) => {
+          pos[s.id] = {
+            x: 20 + (i % perRow) * cellW,
+            y: 20 + Math.floor(i / perRow) * cellH,
+            w: Number(s.w),
+            h: Number(s.h),
+          };
+        });
+        setDirty(true);
+        setInfo('Some slots were stacked on top of each other — they have been auto-arranged into a grid. Review and click “Save layout” to persist.');
+      } else {
+        setDirty(false);
+      }
       setPositions(pos);
-      setDirty(false);
     }
     setLoading(false);
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -67,23 +90,25 @@ export default function LayoutDesignerPage() {
 
   // ---------- Method A: automatic generation ----------
   function generateAuto() {
+    // Uniform cell size based on the LARGEST slot so different categories
+    // (two-wheelers vs cars) can never overlap in the grid.
+    const cellW = Math.max(...slots.map((s) => (s.category === 'two_wheeler' ? 45 : s.category === 'large_car' ? 72 : 62))) + spacing;
+    const cellH = Math.max(...slots.map((s) => (s.category === 'two_wheeler' ? 72 : s.category === 'large_car' ? 118 : 104))) + spacing;
     const pos: Record<string, { x: number; y: number; w: number; h: number }> = {};
     slots.forEach((s, i) => {
       const col = i % cols;
       const row = Math.floor(i / cols);
       const w = s.category === 'two_wheeler' ? 45 : s.category === 'large_car' ? 72 : 62;
       const h = s.category === 'two_wheeler' ? 72 : s.category === 'large_car' ? 118 : 104;
-      const stepX = w + spacing;
-      const stepY = h + spacing;
       if (orientation === 'horizontal') {
-        pos[s.id] = { x: 20 + col * stepX, y: 20 + row * stepY, w, h };
+        pos[s.id] = { x: 20 + col * cellW, y: 20 + row * cellH, w, h };
       } else {
-        pos[s.id] = { x: 20 + row * stepX, y: 20 + col * stepY, w, h };
+        pos[s.id] = { x: 20 + row * cellW, y: 20 + col * cellH, w, h };
       }
     });
     setPositions(pos);
     setDirty(true);
-    setInfo(`Automatic grid generated: ${rows} rows × ${cols} columns for ${slots.length} slots.`);
+    setInfo(`Automatic grid generated: ${cols} columns for ${slots.length} slots, using uniform cells (${Math.round(cellW)}×${Math.round(cellH)} px) so categories never overlap.`);
   }
 
   // ---------- Method B: manual drag ----------
@@ -129,60 +154,78 @@ export default function LayoutDesignerPage() {
 
   // ---------- Save layout ----------
   async function saveLayout() {
-    if (!locationId) return;
+    if (!locationId) {
+      setInfo('Please select a parking location first, then save.');
+      return;
+    }
     setBusy(true);
     setInfo(null);
 
-    const { data: layout, error: layoutErr } = await supabase
-      .from('parking_layouts')
-      .insert({
-        location_id: locationId,
-        name: `Layout ${new Date().toLocaleString('en-IN')}`,
-        method: dirty ? 'manual' : 'auto',
-        rows,
-        cols,
-        spacing,
-        orientation,
-      })
-      .select('id')
-      .single();
-
-    if (layoutErr) {
-      setInfo(`Save failed: ${layoutErr.message}`);
-      setBusy(false);
-      return;
-    }
-
-    // Persist positions to slot records
-    for (const s of slots) {
-      const p = positions[s.id];
-      if (!p) continue;
-      await supabase
-        .from('parking_slots')
-        .update({
-          layout_id: layout.id,
-          x: p.x,
-          y: p.y,
-          w: p.w,
-          h: p.h,
-          row_idx: Math.round(p.y),
-          col_idx: Math.round(p.x),
-          orientation: p.w > p.h ? 'horizontal' : 'vertical',
+    try {
+      const { data: layout, error: layoutErr } = await supabase
+        .from('parking_layouts')
+        .insert({
+          location_id: locationId,
+          name: `Layout ${new Date().toLocaleString('en-IN')}`,
+          method: dirty ? 'manual' : 'auto',
+          rows,
+          cols,
+          spacing,
+          orientation,
+          created_by: (await supabase.auth.getUser()).data.user?.id ?? null,
         })
-        .eq('id', s.id);
+        .select('id')
+        .single();
+
+      if (layoutErr || !layout) {
+        setInfo(`Save failed: ${layoutErr?.message ?? 'could not create the layout record.'}`);
+        return;
+      }
+
+      // Persist positions to slot records — collect failures instead of hiding them
+      const failed: string[] = [];
+      for (const s of slots) {
+        const p = positions[s.id];
+        if (!p) continue;
+        const { error: updErr } = await supabase
+          .from('parking_slots')
+          .update({
+            layout_id: layout.id,
+            x: p.x,
+            y: p.y,
+            w: p.w,
+            h: p.h,
+            row_idx: Math.round(p.y),
+            col_idx: Math.round(p.x),
+            orientation: p.w > p.h ? 'horizontal' : 'vertical',
+          })
+          .eq('id', s.id);
+        if (updErr) failed.push(s.slot_code);
+      }
+
+      await supabase.rpc('log_audit', {
+        p_action: 'layout_saved',
+        p_entity: 'parking_layouts',
+        p_entity_id: layout.id,
+        p_details: { location_id: locationId, slots: slots.length, rows, cols },
+      });
+
+      setDirty(false);
+      if (failed.length > 0) {
+        setSaved(false);
+        setInfo(
+          `Layout record saved, but ${failed.length} slot position(s) failed to update (${failed.slice(0, 5).join(', ')}…). Error on first failure: check your permissions and try again.`
+        );
+      } else {
+        setSaved(true);
+        setInfo(`Layout saved. Positions persisted for all ${slots.length} slot(s). Reload the page to confirm.`);
+      }
+    } catch (e) {
+      setSaved(false);
+      setInfo(`Save failed: ${e instanceof Error ? e.message : 'unexpected error'}`);
+    } finally {
+      setBusy(false);
     }
-
-    await supabase.rpc('log_audit', {
-      p_action: 'layout_saved',
-      p_entity: 'parking_layouts',
-      p_entity_id: layout.id,
-      p_details: { location_id: locationId, slots: slots.length, rows, cols },
-    });
-
-    setBusy(false);
-    setDirty(false);
-    setSaved(true);
-    setInfo('Layout saved. Slot positions are persisted with each slot record.');
   }
 
   if (loading) {

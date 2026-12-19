@@ -12,7 +12,7 @@ import {
   TableShell,
 } from '@/components/ui';
 import { ALLOC_PREFIX, SLOT_PREFIX, VEHICLE_CATEGORIES, ALLOCATIONS } from '@/lib/constants';
-import { allocationLabel, categoryLabel, formatDateTime } from '@/lib/utils';
+import { allocationLabel, categoryLabel, cn, formatDateTime } from '@/lib/utils';
 import { History, LayoutGrid, Pencil, Plus, Power, Trash2 } from 'lucide-react';
 import type { AuditLog, ParkingLocation, ParkingSlot } from '@/lib/types';
 
@@ -47,6 +47,10 @@ export default function AdminSlotsPage() {
   const [editStatus, setEditStatus] = useState('active');
   const [editLength, setEditLength] = useState(200);
   const [editWidth, setEditWidth] = useState(100);
+
+  // Bulk selection
+  const [selected, setSelected] = useState<Set<string>>(new Set());
+  const [bulkInfo, setBulkInfo] = useState<string | null>(null);
 
   const load = useCallback(async () => {
     const { data: locs } = await supabase
@@ -110,6 +114,25 @@ export default function AdminSlotsPage() {
     let nextSeq = Math.max(0, ...(existing ?? []).map((s) => s.seq)) + 1;
     const prefix = `${SLOT_PREFIX[category]}-${ALLOC_PREFIX[allocation]}`;
 
+    // Place new slots WITHOUT overlapping existing ones: start to the right of
+    // the rightmost existing slot; wrap to a fresh row below everything when
+    // the row would run off the designer canvas.
+    const { data: allNow } = await supabase
+      .from('parking_slots')
+      .select('x, y, w, h')
+      .eq('location_id', locationId);
+    const rects = (allNow ?? []).map((s) => ({
+      x: Number(s.x),
+      y: Number(s.y),
+      w: Number(s.w),
+      h: Number(s.h),
+    }));
+    const maxRight = rects.length ? Math.max(...rects.map((r) => r.x + r.w)) : 0;
+    const maxBottom = rects.length ? Math.max(...rects.map((r) => r.y + r.h)) : 0;
+    let startX = maxRight > 0 ? maxRight + 20 : 20;
+    const startY = maxBottom > 0 ? maxBottom + 30 : 20;
+    if (startX + 10 * 80 > 1400) startX = 20;
+
     const rows = [];
     for (let i = 0; i < count; i++) {
       let code = `${prefix}-${String(nextSeq).padStart(3, '0')}`;
@@ -130,8 +153,8 @@ export default function AdminSlotsPage() {
         seq: nextSeq,
         row_idx: row,
         col_idx: col,
-        x: 20 + col * 80,
-        y: 20 + row * 130,
+        x: startX + col * 80,
+        y: startY + row * 130,
         w: category === 'two_wheeler' ? 45 : 65,
         h: category === 'two_wheeler' ? 75 : 110,
       });
@@ -194,6 +217,83 @@ export default function AdminSlotsPage() {
       p_entity_id: slot.id,
       p_details: { slot_code: slot.slot_code },
     });
+    load();
+  }
+
+  function toggleSelect(id: string) {
+    setSelected((prev) => {
+      const next = new Set(prev);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      return next;
+    });
+    setBulkInfo(null);
+  }
+
+  function selectAllFiltered() {
+    setSelected(new Set(filtered.map((s) => s.id)));
+    setBulkInfo(null);
+  }
+
+  function clearSelection() {
+    setSelected(new Set());
+    setBulkInfo(null);
+  }
+
+  async function bulkRemove() {
+    const targets = slots.filter((s) => selected.has(s.id));
+    if (targets.length === 0) return;
+    if (
+      !confirm(
+        `Remove ${targets.length} selected slot(s)?\n\nSlots that have any bookings will be skipped automatically. This cannot be undone.`
+      )
+    )
+      return;
+
+    setBusy(true);
+    setBulkInfo(null);
+
+    // Slots referenced by bookings cannot be deleted (FK) — find and skip them.
+    const { data: booked } = await supabase
+      .from('bookings')
+      .select('slot_id')
+      .in(
+        'slot_id',
+        targets.map((s) => s.id)
+      );
+    const bookedIds = new Set((booked ?? []).map((b) => b.slot_id));
+    const deletable = targets.filter((s) => !bookedIds.has(s.id));
+    const skipped = targets.filter((s) => bookedIds.has(s.id));
+
+    const removedCodes: string[] = [];
+    const failedCodes: string[] = [];
+    for (const s of deletable) {
+      const { error: err } = await supabase.from('parking_slots').delete().eq('id', s.id);
+      if (err) {
+        failedCodes.push(s.slot_code);
+      } else {
+        removedCodes.push(s.slot_code);
+        await supabase.rpc('log_audit', {
+          p_action: 'slot_removed',
+          p_entity: 'parking_slots',
+          p_entity_id: s.id,
+          p_details: { slot_code: s.slot_code, bulk: true },
+        });
+      }
+    }
+
+    const parts = [`Removed ${removedCodes.length} slot(s).`];
+    if (skipped.length)
+      parts.push(
+        `Skipped ${skipped.length} with bookings (${skipped.slice(0, 3).map((s) => s.slot_code).join(', ')}${skipped.length > 3 ? '…' : ''}).`
+      );
+    if (failedCodes.length)
+      parts.push(
+        `Failed ${failedCodes.length} (${failedCodes.slice(0, 3).join(', ')}${failedCodes.length > 3 ? '…' : ''}).`
+      );
+    setBulkInfo(parts.join(' '));
+    setSelected(new Set());
+    setBusy(false);
     load();
   }
 
@@ -280,6 +380,40 @@ export default function AdminSlotsPage() {
         </span>
       </div>
 
+      {/* Bulk selection toolbar */}
+      {filtered.length > 0 && (
+        <div className="mb-4 flex flex-wrap items-center justify-between gap-3 rounded-xl border border-slate-200 bg-white px-4 py-3">
+          <div className="flex flex-wrap items-center gap-2 text-sm">
+            <span className="font-semibold text-navy-900">
+              {selected.size === 0 ? 'No slots selected' : `${selected.size} slot(s) selected`}
+            </span>
+            <button type="button" onClick={selectAllFiltered} className="btn-secondary !px-3 !py-1.5 !text-xs">
+              Select all shown ({filtered.length})
+            </button>
+            {selected.size > 0 && (
+              <button type="button" onClick={clearSelection} className="btn-secondary !px-3 !py-1.5 !text-xs">
+                Clear selection
+              </button>
+            )}
+          </div>
+          <button
+            type="button"
+            onClick={bulkRemove}
+            disabled={busy || selected.size === 0}
+            className="inline-flex items-center gap-2 rounded-lg border border-red-300 bg-red-50 px-4 py-2 text-sm font-semibold text-red-700 hover:bg-red-100 disabled:cursor-not-allowed disabled:opacity-50"
+          >
+            <Trash2 className="h-4 w-4" aria-hidden />
+            {busy ? 'Removing…' : `Remove selected${selected.size > 0 ? ` (${selected.size})` : ''}`}
+          </button>
+        </div>
+      )}
+
+      {bulkInfo && (
+        <div className="mb-4">
+          <Alert tone="info" title="Bulk removal result">{bulkInfo}</Alert>
+        </div>
+      )}
+
       {filtered.length === 0 ? (
         <EmptyState
           title="No slots defined for this selection"
@@ -294,6 +428,15 @@ export default function AdminSlotsPage() {
         <TableShell>
           <thead>
             <tr>
+              <th className="table-th w-10">
+                <input
+                  type="checkbox"
+                  aria-label="Select all shown slots"
+                  checked={filtered.length > 0 && filtered.every((s) => selected.has(s.id))}
+                  onChange={(e) => (e.target.checked ? selectAllFiltered() : clearSelection())}
+                  className="h-4 w-4 rounded border-slate-300"
+                />
+              </th>
               <th className="table-th">Slot ID</th>
               <th className="table-th">Category</th>
               <th className="table-th">Allocation</th>
@@ -305,7 +448,16 @@ export default function AdminSlotsPage() {
           </thead>
           <tbody className="divide-y divide-slate-100">
             {filtered.map((s) => (
-              <tr key={s.id} className="hover:bg-slate-50">
+              <tr key={s.id} className={cn('hover:bg-slate-50', selected.has(s.id) && 'bg-blue-50/60')}>
+                <td className="table-td">
+                  <input
+                    type="checkbox"
+                    aria-label={`Select slot ${s.slot_code}`}
+                    checked={selected.has(s.id)}
+                    onChange={() => toggleSelect(s.id)}
+                    className="h-4 w-4 rounded border-slate-300"
+                  />
+                </td>
                 <td className="table-td font-semibold text-navy-900">{s.slot_code}</td>
                 <td className="table-td">{categoryLabel(s.category)}</td>
                 <td className="table-td">{allocationLabel(s.allocation)}</td>

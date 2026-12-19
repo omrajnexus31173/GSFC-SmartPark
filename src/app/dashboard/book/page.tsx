@@ -13,12 +13,12 @@ import {
   RefreshCw,
 } from 'lucide-react';
 import {
-  buildISO,
-  categoryLabel,
   allocationLabel,
+  categoryLabel,
   cn,
   formatCountdown,
   formatDateTime,
+  safeBuildISO,
   secondsUntil,
   todayISODate,
 } from '@/lib/utils';
@@ -57,13 +57,23 @@ export default function BookPage() {
   const [holdExpires, setHoldExpires] = useState<string | null>(null);
   const [holdSeconds, setHoldSeconds] = useState(0);
   const [confirming, setConfirming] = useState(false);
+  const [holdingSlotId, setHoldingSlotId] = useState<string | null>(null);
   const holdTimer = useRef<ReturnType<typeof setInterval> | null>(null);
+  const errorRef = useRef<HTMLDivElement | null>(null);
+  const currentUserId = useRef<string | null>(null);
+
+  function showError(message: string) {
+    setError(message);
+    // surface errors even when the user is scrolled down at the slot map
+    requestAnimationFrame(() => errorRef.current?.scrollIntoView({ behavior: 'smooth', block: 'center' }));
+  }
 
   useEffect(() => {
     async function load() {
       const {
         data: { user },
       } = await supabase.auth.getUser();
+      currentUserId.current = user?.id ?? null;
       const [{ data: locs }, { data: vehs }, { data: prof }] = await Promise.all([
         supabase.from('parking_locations').select('*').eq('is_active', true).order('sort_order'),
         supabase
@@ -95,64 +105,76 @@ export default function BookPage() {
     setLoadingSlots(true);
     setSelectedSlot(null);
 
-    const startIso = buildISO(date, startTime);
-    const endIso = buildISO(date, endTime);
+    const startIso = safeBuildISO(date, startTime);
+    const endIso = safeBuildISO(date, endTime);
+    if (!startIso || !endIso) {
+      setError('Please pick a valid date and start / end time.');
+      setLoadingSlots(false);
+      return;
+    }
     if (new Date(endIso) <= new Date(startIso)) {
       setError('End time must be after start time.');
       setLoadingSlots(false);
       return;
     }
 
-    const { data: slotRows, error: slotErr } = await supabase
-      .from('parking_slots')
-      .select('*')
-      .eq('location_id', locationId)
-      .order('seq');
+    try {
+      const { data: slotRows, error: slotErr } = await supabase
+        .from('parking_slots')
+        .select('*')
+        .eq('location_id', locationId)
+        .order('seq');
 
-    if (slotErr) {
-      setError(slotErr.message);
+      if (slotErr) {
+        setError(slotErr.message);
+        return;
+      }
+
+      const all = (slotRows ?? []) as ParkingSlot[];
+      // Compatibility: vehicle category + account allocation (student ↔ student, staff ↔ staff)
+      const compatible = all.filter(
+        (s) => vehicle && s.category === vehicle.category && s.allocation === personType
+      );
+
+      // Confirmed bookings overlapping the window
+      const { data: busyBookings } = await supabase
+        .from('bookings')
+        .select('slot_id')
+        .eq('location_id', locationId)
+        .eq('status', 'confirmed')
+        .lt('start_at', endIso)
+        .gt('end_at', startIso);
+
+      // Active (unexpired) holds overlapping the window — other users' holds
+      // only; your own hold must not grey out your own selection.
+      const nowIso = new Date().toISOString();
+      const { data: activeHolds } = await supabase
+        .from('booking_holds')
+        .select('slot_id, user_id')
+        .eq('location_id', locationId)
+        .eq('status', 'active')
+        .gt('expires_at', nowIso)
+        .lt('start_at', endIso)
+        .gt('end_at', startIso);
+
+      const busy = new Set([
+        ...(busyBookings ?? []).map((b) => b.slot_id),
+        ...(activeHolds ?? [])
+          .filter((h) => h.user_id !== currentUserId.current)
+          .map((h) => h.slot_id),
+      ]);
+
+      const result: SlotAvailability[] = compatible.map((slot) => ({
+        slot,
+        state: slot.status === 'disabled' ? 'disabled' : busy.has(slot.id) ? 'booked' : 'available',
+      }));
+
+      setSlots(result);
+    } catch (e) {
+      showError(e instanceof Error ? e.message : 'Could not load slot availability. Please try again.');
+    } finally {
       setLoadingSlots(false);
-      return;
     }
-
-    const all = (slotRows ?? []) as ParkingSlot[];
-    // Compatibility: vehicle category + account allocation (student ↔ student, staff ↔ staff)
-    const compatible = all.filter(
-      (s) => vehicle && s.category === vehicle.category && s.allocation === personType
-    );
-
-    // Confirmed bookings overlapping the window
-    const { data: busyBookings } = await supabase
-      .from('bookings')
-      .select('slot_id')
-      .eq('location_id', locationId)
-      .eq('status', 'confirmed')
-      .lt('start_at', endIso)
-      .gt('end_at', startIso);
-
-    // Active (unexpired) holds overlapping the window
-    const nowIso = new Date().toISOString();
-    const { data: activeHolds } = await supabase
-      .from('booking_holds')
-      .select('slot_id')
-      .eq('location_id', locationId)
-      .eq('status', 'active')
-      .gt('expires_at', nowIso)
-      .lt('start_at', endIso)
-      .gt('end_at', startIso);
-
-    const busy = new Set([
-      ...(busyBookings ?? []).map((b) => b.slot_id),
-      ...(activeHolds ?? []).map((h) => h.slot_id),
-    ]);
-
-    const result: SlotAvailability[] = compatible.map((slot) => ({
-      slot,
-      state: slot.status === 'disabled' ? 'disabled' : busy.has(slot.id) ? 'booked' : 'available',
-    }));
-
-    setSlots(result);
-    setLoadingSlots(false);
   }, [supabase, locationId, vehicleId, date, startTime, endTime, vehicle, personType]);
 
   useEffect(() => {
@@ -183,72 +205,115 @@ export default function BookPage() {
   }, [holdExpires]);
 
   async function selectSlot(slotId: string) {
+    if (holdingSlotId) return;
     if (holdId) {
       // release previous hold first
-      await supabase.from('booking_holds').delete().eq('id', holdId);
+      try {
+        await supabase.from('booking_holds').delete().eq('id', holdId);
+      } catch {
+        /* ignore — server expires stale holds automatically */
+      }
       setHoldId(null);
       setHoldExpires(null);
     }
     setError(null);
     setInfo(null);
     setSelectedSlot(slotId);
+    setHoldingSlotId(slotId);
 
-    const { data, error: err } = await supabase.rpc('create_slot_hold', {
-      p_slot_id: slotId,
-      p_vehicle_id: vehicleId,
-      p_start_at: buildISO(date, startTime),
-      p_end_at: buildISO(date, endTime),
-    });
+    try {
+      const startIso = safeBuildISO(date, startTime);
+      const endIso = safeBuildISO(date, endTime);
+      if (!startIso || !endIso) {
+        showError('Please pick a valid date and start / end time.');
+        setSelectedSlot(null);
+        return;
+      }
 
-    if (err) {
-      const map: Record<string, string> = {
-        SLOT_HELD: 'This slot was just held by another user. Please pick another slot.',
-        SLOT_BOOKED: 'This slot is already booked for the selected time.',
-        HOLD_EXPIRED: 'Your previous hold expired.',
-        VEHICLE_RESTRICTED: 'Your vehicle is currently restricted and cannot book.',
-        SLOT_INCOMPATIBLE: 'This slot is not compatible with your vehicle or allocation.',
-      };
-      const key = Object.keys(map).find((k) => err.message.includes(k));
-      setError(key ? map[key] : err.message);
+      const { data, error: err } = await supabase.rpc('create_slot_hold', {
+        p_slot_id: slotId,
+        p_vehicle_id: vehicleId,
+        p_start_at: startIso,
+        p_end_at: endIso,
+      });
+
+      if (err) {
+        const map: Record<string, string> = {
+          SLOT_HELD: 'This slot was just held by another user. Please pick another slot.',
+          SLOT_BOOKED: 'This slot is already booked for the selected time.',
+          HOLD_EXPIRED: 'Your previous hold expired.',
+          VEHICLE_RESTRICTED: 'Your vehicle is currently restricted and cannot book.',
+          SLOT_INCOMPATIBLE: 'This slot is not compatible with your vehicle or allocation.',
+          'not authenticated': 'Your session has expired. Please sign in again.',
+          'vehicle not found': 'That vehicle is no longer registered to your account.',
+          'cannot book in the past': 'Please choose a future start time.',
+          BOOKING_TOO_LONG: 'The selected duration is longer than the maximum booking window.',
+        };
+        const key = Object.keys(map).find((k) => err.message.includes(k));
+        showError(key ? map[key] : `Could not hold this slot: ${err.message}`);
+        setSelectedSlot(null);
+        loadSlots();
+        return;
+      }
+
+      if (!data) {
+        showError('The server did not confirm the hold. Please try again.');
+        setSelectedSlot(null);
+        loadSlots();
+        return;
+      }
+
+      setHoldId(data as string);
+      setHoldExpires(new Date(Date.now() + 60 * 1000).toISOString());
+    } catch (e) {
+      showError(
+        e instanceof Error
+          ? `Something went wrong while holding the slot: ${e.message}`
+          : 'Something went wrong while holding the slot. Please check your connection and try again.'
+      );
       setSelectedSlot(null);
-      loadSlots();
-      return;
+    } finally {
+      setHoldingSlotId(null);
     }
-
-    setHoldId(data as string);
-    const expires = new Date(Date.now() + 60 * 1000).toISOString();
-    setHoldExpires(expires);
   }
 
   async function confirmBooking() {
     if (!holdId) return;
     setConfirming(true);
     setError(null);
-    const { data, error: err } = await supabase.rpc('convert_hold_to_booking', {
-      p_hold_id: holdId,
-    });
-    setConfirming(false);
+    try {
+      const { data, error: err } = await supabase.rpc('convert_hold_to_booking', {
+        p_hold_id: holdId,
+      });
 
-    if (err) {
-      const key = err.message.includes('HOLD_EXPIRED')
-        ? 'Your 1-minute hold expired before confirmation. Please select a slot again.'
-        : err.message.includes('SLOT_BOOKED')
-          ? 'This slot was booked by someone else moments ago.'
-          : err.message;
-      setError(key);
-      setHoldId(null);
-      setHoldExpires(null);
-      setSelectedSlot(null);
-      loadSlots();
-      return;
+      if (err) {
+        const key = err.message.includes('HOLD_EXPIRED')
+          ? 'Your 1-minute hold expired before confirmation. Please select a slot again.'
+          : err.message.includes('SLOT_BOOKED')
+            ? 'This slot was booked by someone else moments ago.'
+            : err.message;
+        showError(key);
+        setHoldId(null);
+        setHoldExpires(null);
+        setSelectedSlot(null);
+        loadSlots();
+        return;
+      }
+
+      router.push(`/dashboard/bookings?confirmed=${data}`);
+    } catch (e) {
+      showError(e instanceof Error ? `Could not confirm the booking: ${e.message}` : 'Could not confirm the booking. Please try again.');
+      setConfirming(false);
     }
-
-    router.push(`/dashboard/bookings?confirmed=${data}`);
   }
 
   async function releaseHold() {
     if (holdId) {
-      await supabase.from('booking_holds').delete().eq('id', holdId);
+      try {
+        await supabase.from('booking_holds').delete().eq('id', holdId);
+      } catch {
+        /* ignore — server expires stale holds automatically */
+      }
     }
     setHoldId(null);
     setHoldExpires(null);
@@ -347,7 +412,7 @@ export default function BookPage() {
       </div>
 
       {error && (
-        <div className="mb-4">
+        <div className="mb-4" ref={errorRef}>
           <Alert tone="error" title="Unable to continue">{error}</Alert>
         </div>
       )}
@@ -407,7 +472,7 @@ export default function BookPage() {
           <p className="text-xs text-slate-500">
             Only slots compatible with your vehicle category ({vehicle ? categoryLabel(vehicle.category) : '—'}) and
             your {personType} allocation are shown · Availability for{' '}
-            {formatDateTime(buildISO(date, startTime))}
+            {safeBuildISO(date, startTime) ? formatDateTime(safeBuildISO(date, startTime)!) : 'the selected window'}
           </p>
         </div>
 
@@ -424,6 +489,7 @@ export default function BookPage() {
           <div className="flex flex-wrap gap-3">
             {slots.map(({ slot, state }) => {
               const isSelected = selectedSlot === slot.id;
+              const isHolding = holdingSlotId === slot.id;
               const effective = isSelected ? 'selected' : state;
               const colors: Record<string, string> = {
                 available: 'border-green-500 bg-green-50 hover:border-green-600',
@@ -437,18 +503,22 @@ export default function BookPage() {
                   key={slot.id}
                   type="button"
                   title={`${slot.slot_code} · ${effective}`}
-                  disabled={effective !== 'available' || !!holdId}
+                  disabled={effective !== 'available' || !!holdId || !!holdingSlotId}
                   onClick={() => selectSlot(slot.id)}
                   className={cn(
                     'flex h-24 w-20 flex-col items-center justify-center rounded-lg border-2 text-xs font-semibold transition',
                     colors[effective],
                     effective === 'available' && 'cursor-pointer',
-                    (effective !== 'available' || holdId) && 'cursor-not-allowed opacity-80'
+                    (effective !== 'available' || holdId || holdingSlotId) && 'cursor-not-allowed opacity-80'
                   )}
                 >
                   <span className="text-sm font-bold text-navy-900">{slot.slot_code}</span>
-                  <span className="mt-1 capitalize text-[10px] text-slate-500">{effective}</span>
-                  {isSelected && <CheckCircle2 className="mt-1 h-4 w-4 text-blue-700" aria-hidden />}
+                  <span className="mt-1 capitalize text-[10px] text-slate-500">
+                    {isHolding ? 'Holding…' : effective}
+                  </span>
+                  {(isSelected || isHolding) && (
+                    <CheckCircle2 className="mt-1 h-4 w-4 text-blue-700" aria-hidden />
+                  )}
                 </button>
               );
             })}
