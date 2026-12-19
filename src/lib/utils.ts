@@ -104,6 +104,33 @@ export function safeBuildISO(date: string, time: string): string | null {
   return Number.isNaN(d.getTime()) ? null : d.toISOString();
 }
 
+/**
+ * A sensible default booking window (IST): starts at the next 5-minute mark
+ * and runs for 2 hours; jumps to tomorrow 09:00–12:00 when the day is nearly
+ * over. Client-side only (uses the wall clock at call time).
+ */
+export function computeSmartWindow(): { date: string; start: string; end: string } {
+  const IST_MS = 5.5 * 3600 * 1000;
+  const toIST = (ms: number) => new Date(ms + IST_MS);
+  const pad = (n: number) => String(n).padStart(2, '0');
+  const ymd = (d: Date) => `${d.getUTCFullYear()}-${pad(d.getUTCMonth() + 1)}-${pad(d.getUTCDate())}`;
+  const hm = (d: Date) => `${pad(d.getUTCHours())}:${pad(d.getUTCMinutes())}`;
+
+  // Next 5-minute mark, at least 2 minutes ahead (room for the hold flow).
+  const startMs = Math.ceil((Date.now() + 2 * 60_000) / 300_000) * 300_000;
+  const startD = toIST(startMs);
+
+  // After 23:25 IST there is no useful window left today → tomorrow morning.
+  if (startD.getUTCHours() * 60 + startD.getUTCMinutes() >= 23 * 60 + 25) {
+    const tomorrow = toIST(startMs + 24 * 3600_000);
+    return { date: ymd(tomorrow), start: '09:00', end: '12:00' };
+  }
+
+  const endD = toIST(startMs + 2 * 3600_000);
+  const end = ymd(endD) === ymd(startD) ? hm(endD) : '23:59';
+  return { date: ymd(startD), start: hm(startD), end };
+}
+
 export function todayISODate(): string {
   return new Date().toLocaleDateString('en-CA', { timeZone: 'Asia/Kolkata' });
 }

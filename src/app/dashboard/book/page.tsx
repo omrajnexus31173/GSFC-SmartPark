@@ -16,6 +16,7 @@ import {
   allocationLabel,
   categoryLabel,
   cn,
+  computeSmartWindow,
   formatCountdown,
   formatDateTime,
   safeBuildISO,
@@ -23,6 +24,9 @@ import {
   todayISODate,
 } from '@/lib/utils';
 import type { ParkingLocation, ParkingSlot, RegisteredVehicle, SlotAvailability } from '@/lib/types';
+
+/** Server-side grace: a booking may start up to 10 minutes in the past ("book now"). */
+const PAST_GRACE_MS = 10 * 60 * 1000;
 
 const LEGEND = [
   { color: '#16a34a', label: 'Available' },
@@ -90,6 +94,22 @@ export default function BookPage() {
       if (prof?.person_type) setPersonType(prof.person_type);
       if (!locationId && locs && locs.length) setLocationId(locs[0].id);
       if (vehs && vehs.length) setVehicleId(vehs[0].id);
+
+      // If the default/selected window has already passed (e.g. the page
+      // defaults to 09:00 but it is already afternoon), move to the next
+      // bookable window instead of showing green slots that cannot be held.
+      const startMs = safeBuildISO(date, startTime)
+        ? new Date(safeBuildISO(date, startTime)!).getTime()
+        : NaN;
+      if (Number.isNaN(startMs) || startMs < Date.now() - PAST_GRACE_MS) {
+        const w = computeSmartWindow();
+        setDate(w.date);
+        setStartTime(w.start);
+        setEndTime(w.end);
+        setInfo(
+          `The previous start time had already passed — the window was moved to the next available slot (${w.date} · ${w.start}–${w.end}).`
+        );
+      }
       setLoading(false);
     }
     load();
@@ -101,7 +121,6 @@ export default function BookPage() {
   const loadSlots = useCallback(async () => {
     if (!locationId || !vehicleId) return;
     setError(null);
-    setInfo(null);
     setLoadingSlots(true);
     setSelectedSlot(null);
 
@@ -114,6 +133,15 @@ export default function BookPage() {
     }
     if (new Date(endIso) <= new Date(startIso)) {
       setError('End time must be after start time.');
+      setLoadingSlots(false);
+      return;
+    }
+    if (new Date(startIso).getTime() < Date.now() - PAST_GRACE_MS) {
+      // Never show green slots for a window that cannot be held.
+      setSlots([]);
+      setError(
+        'This start time has already passed. Choose a current or future start time (up to 10 minutes in the past is allowed) — or click “Refresh availability” to jump to the next bookable window.'
+      );
       setLoadingSlots(false);
       return;
     }
@@ -229,6 +257,13 @@ export default function BookPage() {
         setSelectedSlot(null);
         return;
       }
+      if (new Date(startIso).getTime() < Date.now() - PAST_GRACE_MS) {
+        showError(
+          'This start time has already passed. Please choose a current or future start time (up to 10 minutes in the past is allowed).'
+        );
+        setSelectedSlot(null);
+        return;
+      }
 
       const { data, error: err } = await supabase.rpc('create_slot_hold', {
         p_slot_id: slotId,
@@ -246,7 +281,8 @@ export default function BookPage() {
           SLOT_INCOMPATIBLE: 'This slot is not compatible with your vehicle or allocation.',
           'not authenticated': 'Your session has expired. Please sign in again.',
           'vehicle not found': 'That vehicle is no longer registered to your account.',
-          'cannot book in the past': 'Please choose a future start time.',
+          'cannot book in the past':
+            'This start time has already passed. Please choose a current or future start time (up to 10 minutes in the past is allowed).',
           BOOKING_TOO_LONG: 'The selected duration is longer than the maximum booking window.',
         };
         const key = Object.keys(map).find((k) => err.message.includes(k));
@@ -322,6 +358,21 @@ export default function BookPage() {
     loadSlots();
   }
 
+  function refreshAvailability() {
+    const startIso = safeBuildISO(date, startTime);
+    if (!startIso || new Date(startIso).getTime() < Date.now() - PAST_GRACE_MS) {
+      // The window is stale — jump to the next bookable one (the changed
+      // inputs trigger a reload automatically).
+      const w = computeSmartWindow();
+      setDate(w.date);
+      setStartTime(w.start);
+      setEndTime(w.end);
+      setInfo(`Window moved to the next available slot (${w.date} · ${w.start}–${w.end}).`);
+      return;
+    }
+    loadSlots();
+  }
+
   if (loading) {
     return (
       <div className="flex items-center justify-center py-24">
@@ -350,7 +401,7 @@ export default function BookPage() {
         title="Book Parking"
         subtitle="Select your vehicle, date and time — then pick a slot from the live map."
         actions={
-          <button type="button" onClick={loadSlots} className="btn-secondary">
+          <button type="button" onClick={refreshAvailability} className="btn-secondary">
             <RefreshCw className="h-4 w-4" aria-hidden /> Refresh availability
           </button>
         }
@@ -529,9 +580,10 @@ export default function BookPage() {
           <Info className="mt-0.5 h-3.5 w-3.5 shrink-0" aria-hidden />
           <p>
             Slots in <strong>green</strong> are available for the selected window. Selecting a
-            slot holds it for <strong>60 seconds</strong> while you confirm. Availability is
-            enforced server-side in the database — two users can never hold or book the same
-            slot for overlapping times.
+            slot holds it for <strong>60 seconds</strong> while you confirm. The start time must
+            be now or in the future (up to <strong>10 minutes in the past</strong> is allowed for
+            &ldquo;book now&rdquo;). Availability is enforced server-side in the database — two
+            users can never hold or book the same slot for overlapping times.
           </p>
         </div>
       </div>
